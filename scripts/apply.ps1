@@ -5,10 +5,13 @@ param (
 )
 
 $ErrorActionPreference = "Stop"
-$root = (Split-Path -Parent $PSScriptRoot)
-$userDir = "$env:USERPROFILE\.t3\userdata"
-$cursorDir = "$env:USERPROFILE\.cursor"
-$geminiDir = "$env:USERPROFILE\.gemini\config"
+. "$PSScriptRoot\sync-utils.ps1"
+if (Invoke-InPwshIfAvailable $PSCommandPath $PSBoundParameters) { exit $LASTEXITCODE }
+
+$root = $script:SyncRoot
+$userDir = $script:UserDir
+$cursorDir = $script:CursorDir
+$geminiDir = $script:GeminiDir
 $providersRoot = "$root\config\providers"
 $geminiTarget = "$providersRoot\gemini"
 
@@ -39,10 +42,6 @@ if ($Symlink) {
     New-Item -ItemType SymbolicLink -Path "$userDir\keybindings.json" -Target "$root\config\keybindings.json" -Force | Out-Null
     Write-Host "  [Linked] keybindings.json"
 
-    if (Test-Path "$userDir\desktop-settings.json") { Remove-Item "$userDir\desktop-settings.json" -Force }
-    New-Item -ItemType SymbolicLink -Path "$userDir\desktop-settings.json" -Target "$root\config\desktop-settings.json" -Force | Out-Null
-    Write-Host "  [Linked] desktop-settings.json"
-
     if (Test-Path "$root\config\mcp.json") {
         if (!(Test-Path $cursorDir)) { New-Item -ItemType Directory -Path $cursorDir -Force | Out-Null }
         if (Test-Path "$cursorDir\mcp.json") { Remove-Item "$cursorDir\mcp.json" -Force }
@@ -57,13 +56,10 @@ if ($Symlink) {
     Copy-Item "$root\config\keybindings.json" "$userDir\keybindings.json" -Force
     Write-Host "  [Copied] keybindings.json"
 
-    Copy-Item "$root\config\desktop-settings.json" "$userDir\desktop-settings.json" -Force
-
-
     if (Test-Path "$root\config\themes") {
         Copy-DirectorySafely -SourceDir "$root\config\themes" -TargetDir "$userDir\themes"
         Write-Host "  [Copied] themes -> ~/.t3/userdata/themes"
-    }    Write-Host "  [Copied] desktop-settings.json"
+    }
 
     if (Test-Path "$root\config\mcp.json") {
         if (!(Test-Path $cursorDir)) { New-Item -ItemType Directory -Path $cursorDir -Force | Out-Null }
@@ -73,13 +69,15 @@ if ($Symlink) {
 }
 
 if (Test-Path "$root\config\settings.template.json") {
-    $template = Get-Content "$root\config\settings.template.json" -Raw | ConvertFrom-Json
+    $template = Read-JsonFile "$root\config\settings.template.json"
     if (Test-Path "$userDir\settings.json") {
-        $existing = Get-Content "$userDir\settings.json" -Raw | ConvertFrom-Json
-        if ($template.favorites) { $existing.favorites = $template.favorites }
-        if ($template.providerModelPreferences) { $existing.providerModelPreferences = $template.providerModelPreferences }
-        if ($template.defaultModelSelection) { $existing.defaultModelSelection = $template.defaultModelSelection }
-        $existing | ConvertTo-Json -Depth 10 | Set-Content "$userDir\settings.json" -Encoding UTF8
+        $existing = Read-JsonFile "$userDir\settings.json"
+        foreach ($k in $script:SharedSettingsKeys) {
+            if ($null -eq $template.$k) { continue }
+            if ($existing.PSObject.Properties[$k]) { $existing.$k = $template.$k }
+            else { $existing | Add-Member -NotePropertyName $k -NotePropertyValue $template.$k }
+        }
+        Write-JsonFile -Path "$userDir\settings.json" -Value $existing
         Write-Host "  [Merged] preferences into settings.json (preserved local auth tokens)"
     } else {
         Copy-Item "$root\config\settings.template.json" "$userDir\settings.json" -Force
@@ -96,10 +94,10 @@ if (Test-Path $geminiTarget) {
 
     # 1. Merge config.json (preserve local machine settings while adopting repo plugins & permissions)
     if (Test-Path "$geminiTarget\config.json") {
-        $repoCfg = Get-Content "$geminiTarget\config.json" -Raw | ConvertFrom-Json
+        $repoCfg = Read-JsonFile "$geminiTarget\config.json"
         if (Test-Path "$geminiDir\config.json") {
             try {
-                $localCfg = Get-Content "$geminiDir\config.json" -Raw | ConvertFrom-Json
+                $localCfg = Read-JsonFile "$geminiDir\config.json"
                 
                 # Merge plugins into local
                 if ($repoCfg.plugins) {
@@ -127,10 +125,10 @@ if (Test-Path $geminiTarget) {
                             $allowList += $grant
                         }
                     }
-                    $localCfg.userSettings.globalPermissionGrants.allow = $allowList
+                    $localCfg.userSettings.globalPermissionGrants | Add-Member -NotePropertyName "allow" -NotePropertyValue $allowList -Force
                 }
                 
-                $localCfg | ConvertTo-Json -Depth 10 | Set-Content "$geminiDir\config.json" -Encoding UTF8
+                Write-JsonFile -Path "$geminiDir\config.json" -Value $localCfg
                 Write-Host "  [Merged] gemini/config.json (merged plugins & permission grants into local)"
             } catch {
                 Copy-Item "$geminiTarget\config.json" "$geminiDir\config.json" -Force
@@ -144,16 +142,14 @@ if (Test-Path $geminiTarget) {
 
     # 2. Merge mcp_config.json
     if (Test-Path "$geminiTarget\mcp_config.json") {
-        $repoMcpRaw = Get-Content "$geminiTarget\mcp_config.json" -Raw
-        if ($repoMcpRaw -and $repoMcpRaw.Trim()) {
+        $repoMcp = Read-JsonFile "$geminiTarget\mcp_config.json"
+        if ($repoMcp) {
             try {
-                $repoMcp = $repoMcpRaw | ConvertFrom-Json
                 $localMcpPath = "$geminiDir\mcp_config.json"
                 $localServers = [ordered]@{}
                 if (Test-Path $localMcpPath) {
-                    $localRaw = Get-Content $localMcpPath -Raw
-                    if ($localRaw -and $localRaw.Trim()) {
-                        $localObj = $localRaw | ConvertFrom-Json
+                    $localObj = Read-JsonFile $localMcpPath
+                    if ($localObj) {
                         if ($localObj.mcpServers) {
                             foreach ($p in $localObj.mcpServers.PSObject.Properties) {
                                 $localServers[$p.Name] = $p.Value
@@ -167,7 +163,7 @@ if (Test-Path $geminiTarget) {
                     }
                 }
                 $mergedLocalObj = [PSCustomObject]@{ mcpServers = [PSCustomObject]$localServers }
-                $mergedLocalObj | ConvertTo-Json -Depth 10 | Set-Content $localMcpPath -Encoding UTF8
+                Write-JsonFile -Path $localMcpPath -Value $mergedLocalObj
                 Write-Host "  [Merged] gemini/mcp_config.json ($($localServers.Keys.Count) servers configured: $($localServers.Keys -join ', '))"
             } catch {
                 Copy-Item "$geminiTarget\mcp_config.json" "$geminiDir\mcp_config.json" -Force
@@ -237,5 +233,8 @@ if ($SyncSecrets) {
     Write-Host "`nSyncing secrets from Bitwarden..." -ForegroundColor Cyan
     & "$PSScriptRoot\sync-secrets.ps1"
 }
+
+# Local files now match HEAD; later syncs merge upstream changes relative to this commit.
+Set-LastSyncCommit "HEAD"
 
 Write-Host "`nApply completed successfully! Restart T3 Code to ensure all settings take effect." -ForegroundColor Green

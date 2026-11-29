@@ -1,4 +1,5 @@
 # backup.ps1: Exports local T3, provider configs, skills, plugins, and MCP configs to the repository
+# Exit codes: 0 ok, 1 error, 3 ok but some secrets were masked without being stored in Bitwarden.
 param (
     [switch]$Commit,
     [string]$Message,
@@ -6,16 +7,17 @@ param (
 )
 
 $ErrorActionPreference = "Stop"
-$root = (Split-Path -Parent $PSScriptRoot)
-$userDir = "$env:USERPROFILE\.t3\userdata"
-$cursorDir = "$env:USERPROFILE\.cursor"
-$geminiDir = "$env:USERPROFILE\.gemini\config"
+. "$PSScriptRoot\sync-utils.ps1"
+if (Invoke-InPwshIfAvailable $PSCommandPath $PSBoundParameters) { exit $LASTEXITCODE }
+. "$PSScriptRoot\secret-utils.ps1"
+
+$root = $script:SyncRoot
+$userDir = $script:UserDir
+$cursorDir = $script:CursorDir
+$geminiDir = $script:GeminiDir
 $providersRoot = "$root\config\providers"
 $hostName = $env:COMPUTERNAME
 $promptToStore = -not $NoSecretPrompt
-
-# Load secret scanning and Bitwarden helpers
-. "$PSScriptRoot\secret-utils.ps1"
 
 function Copy-DirectorySafely {
     param (
@@ -30,34 +32,28 @@ function Copy-DirectorySafely {
 
 Write-Host "Backing up T3 configs from $userDir to $root\config (Host: $hostName)..." -ForegroundColor Cyan
 
-if (Test-Path "$userDir\client-settings.json") {
-    Copy-Item "$userDir\client-settings.json" "$root\config\client-settings.json" -Force
-    Write-Host "  [+] client-settings.json"
-}
-
-if (Test-Path "$userDir\keybindings.json") {
-    Copy-Item "$userDir\keybindings.json" "$root\config\keybindings.json" -Force
-    Write-Host "  [+] keybindings.json"
-}
-
-if (Test-Path "$userDir\desktop-settings.json") {
-    Copy-Item "$userDir\desktop-settings.json" "$root\config\desktop-settings.json" -Force
-    Write-Host "  [+] desktop-settings.json"
+# desktop-settings.json (window size/position) is machine-specific and intentionally not synced.
+foreach ($f in @("client-settings.json", "keybindings.json")) {
+    if (Test-Path "$userDir\$f") {
+        Copy-Item "$userDir\$f" "$root\config\$f" -Force
+        Write-Host "  [+] $f"
+    }
 }
 
 if (Test-Path "$userDir\settings.json") {
-    $settings = Get-Content "$userDir\settings.json" -Raw | ConvertFrom-Json
+    $settings = Read-JsonFile "$userDir\settings.json"
     if ($settings.sourceControlHosts) {
         $settings.sourceControlHosts = [PSCustomObject]@{}
     }
-    $settings | ConvertTo-Json -Depth 10 | Set-Content "$root\config\settings.template.json" -Encoding UTF8
+    Sanitize-ObjectSecrets -Obj $settings -ContextName "settings.json" -InteractivePrompt:$promptToStore
+    Write-JsonFile -Path "$root\config\settings.template.json" -Value $settings
     Write-Host "  [+] settings.template.json (sanitized)"
 }
 
 if (Test-Path "$cursorDir\mcp.json") {
-    $mcpContent = Get-Content "$cursorDir\mcp.json" -Raw | ConvertFrom-Json
-    Sanitize-ObjectSecrets -Obj $mcpContent -ContextName "mcp.json" -InteractivePrompt:$promptToStore | Out-Null
-    $mcpContent | ConvertTo-Json -Depth 10 | Set-Content "$root\config\mcp.json" -Encoding UTF8
+    $mcpContent = Read-JsonFile "$cursorDir\mcp.json"
+    Sanitize-ObjectSecrets -Obj $mcpContent -ContextName "mcp.json" -InteractivePrompt:$promptToStore
+    Write-JsonFile -Path "$root\config\mcp.json" -Value $mcpContent
     Write-Host "  [+] mcp.json (from ~/.cursor/mcp.json)"
 }
 
@@ -79,13 +75,13 @@ if (Test-Path $geminiDir) {
     $repoConfigPath = "$geminiTarget\config.json"
     $localConfigPath = "$geminiDir\config.json"
     if (Test-Path $localConfigPath) {
-        $gConfig = Get-Content $localConfigPath -Raw | ConvertFrom-Json
-        
+        $gConfig = Read-JsonFile $localConfigPath
+
         # Merge with existing repo config to prevent losing plugins or permissions from other machines
         if (Test-Path $repoConfigPath) {
             try {
-                $repoConfig = Get-Content $repoConfigPath -Raw | ConvertFrom-Json
-                
+                $repoConfig = Read-JsonFile $repoConfigPath
+
                 # Merge plugins: preserve plugins from repo if missing locally
                 if ($repoConfig.plugins) {
                     if (-not $gConfig.plugins) {
@@ -97,7 +93,7 @@ if (Test-Path $geminiDir) {
                         }
                     }
                 }
-                
+
                 # Merge globalPermissionGrants: union allow list
                 if ($repoConfig.userSettings.globalPermissionGrants.allow) {
                     if (-not $gConfig.userSettings) {
@@ -112,15 +108,15 @@ if (Test-Path $geminiDir) {
                             $existingAllow += $grant
                         }
                     }
-                    $gConfig.userSettings.globalPermissionGrants.allow = $existingAllow
+                    $gConfig.userSettings.globalPermissionGrants | Add-Member -NotePropertyName "allow" -NotePropertyValue $existingAllow -Force
                 }
             } catch {
                 Write-Warning "Could not parse existing repo config.json during merge: $_"
             }
         }
 
-        Sanitize-ObjectSecrets -Obj $gConfig -ContextName "gemini/config.json" -InteractivePrompt:$promptToStore | Out-Null
-        $gConfig | ConvertTo-Json -Depth 10 | Set-Content $repoConfigPath -Encoding UTF8
+        Sanitize-ObjectSecrets -Obj $gConfig -ContextName "gemini/config.json" -InteractivePrompt:$promptToStore
+        Write-JsonFile -Path $repoConfigPath -Value $gConfig
         Write-Host "  [+] gemini/config.json (merged plugins & settings)"
     }
 
@@ -129,38 +125,23 @@ if (Test-Path $geminiDir) {
     $localMcpPath = "$geminiDir\mcp_config.json"
     $mergedMcpServers = [ordered]@{}
 
-    if (Test-Path $repoMcpPath) {
-        $repoRaw = Get-Content $repoMcpPath -Raw
-        if ($repoRaw -and $repoRaw.Trim()) {
-            try {
-                $repoMcp = $repoRaw | ConvertFrom-Json
-                if ($repoMcp.mcpServers) {
-                    foreach ($s in $repoMcp.mcpServers.PSObject.Properties) {
-                        $mergedMcpServers[$s.Name] = $s.Value
-                    }
+    foreach ($src in @($repoMcpPath, $localMcpPath)) {
+        try {
+            $parsed = Read-JsonFile $src
+            if ($parsed -and $parsed.mcpServers) {
+                foreach ($s in $parsed.mcpServers.PSObject.Properties) {
+                    $mergedMcpServers[$s.Name] = $s.Value
                 }
-            } catch {}
-        }
-    }
-
-    if (Test-Path $localMcpPath) {
-        $localRaw = Get-Content $localMcpPath -Raw
-        if ($localRaw -and $localRaw.Trim()) {
-            try {
-                $localMcp = $localRaw | ConvertFrom-Json
-                if ($localMcp.mcpServers) {
-                    foreach ($s in $localMcp.mcpServers.PSObject.Properties) {
-                        $mergedMcpServers[$s.Name] = $s.Value
-                    }
-                }
-            } catch {}
+            }
+        } catch {
+            Write-Warning "Could not parse $($src): $_"
         }
     }
 
     if ($mergedMcpServers.Keys.Count -gt 0) {
         $mcpObj = [PSCustomObject]@{ mcpServers = [PSCustomObject]$mergedMcpServers }
-        Sanitize-ObjectSecrets -Obj $mcpObj -ContextName "gemini/mcp_config.json" -InteractivePrompt:$promptToStore | Out-Null
-        $mcpObj | ConvertTo-Json -Depth 10 | Set-Content $repoMcpPath -Encoding UTF8
+        Sanitize-ObjectSecrets -Obj $mcpObj -ContextName "gemini/mcp_config.json" -InteractivePrompt:$promptToStore
+        Write-JsonFile -Path $repoMcpPath -Value $mcpObj
         Write-Host "  [+] gemini/mcp_config.json (merged $($mergedMcpServers.Keys.Count) servers: $($mergedMcpServers.Keys -join ', '))"
     }
 
@@ -230,27 +211,38 @@ Write-Host "`nBackup completed!" -ForegroundColor Green
 
 if ($Commit) {
     Set-Location $root
-    $statusLines = (git status --porcelain)
-    if (-not $statusLines) {
+    # Only stage what backup writes; anything else in the repo is left for a manual commit.
+    # Staging first means files whose only change is line endings drop out of the list.
+    Invoke-GitChecked add -A '--' $script:SyncedRepoPaths | Out-Null
+    $stagedFiles = @(Invoke-GitChecked diff --cached --name-only --no-renames '--' $script:SyncedRepoPaths | Where-Object { $_ })
+    if ($stagedFiles.Count -eq 0) {
         Write-Host "No changes detected to commit." -ForegroundColor Yellow
-        return
-    }
-
-    # Determine changed files
-    $changedList = @()
-    foreach ($line in $statusLines) {
-        $f = $line.Substring(3).Trim()
-        $changedList += [System.IO.Path]::GetFileName($f)
-    }
-    $changedSummary = ($changedList | Select-Object -Unique) -join ", "
-
-    if ([string]::IsNullOrWhiteSpace($Message)) {
-        $commitMsg = "sync($hostName): update $changedSummary [source: $hostName]"
     } else {
-        $commitMsg = "$Message [source: $hostName | changed: $changedSummary]"
-    }
+        $changedList = @($stagedFiles | ForEach-Object { [System.IO.Path]::GetFileName($_.Trim('"')) } | Select-Object -Unique)
+        $maxNames = 5
+        $changedSummary = ($changedList | Select-Object -First $maxNames) -join ", "
+        if ($changedList.Count -gt $maxNames) { $changedSummary += " +$($changedList.Count - $maxNames) more" }
 
-    git add .
-    git commit -m $commitMsg
-    Write-Host "Committed changes to git repository: '$commitMsg'" -ForegroundColor Green
+        if ([string]::IsNullOrWhiteSpace($Message)) {
+            $commitMsg = "sync($hostName): update $changedSummary [source: $hostName]"
+        } else {
+            $commitMsg = "$Message [source: $hostName | changed: $changedSummary]"
+        }
+
+        # Path-limited commit: anything else the user had staged stays out of the sync commit.
+        Invoke-GitChecked commit -m $commitMsg '--' $script:SyncedRepoPaths | Out-Null
+        Write-Host "Committed changes to git repository: '$commitMsg'" -ForegroundColor Green
+    }
+    # Local files now match HEAD; later syncs merge upstream changes relative to this commit.
+    Set-LastSyncCommit "HEAD"
 }
+
+if ($script:UnstoredSecrets.Count -gt 0) {
+    Write-Host "`n[!] $($script:UnstoredSecrets.Count) secret(s) were masked in the repo but NOT stored in Bitwarden." -ForegroundColor Red
+    Write-Host "    Other machines will get empty values for these until you store them (re-run backup.ps1 without -NoSecretPrompt):" -ForegroundColor Red
+    foreach ($s in $script:UnstoredSecrets) {
+        Write-Host "    - $($s.Placeholder) at $($s.Location)" -ForegroundColor Yellow
+    }
+    exit 3
+}
+exit 0

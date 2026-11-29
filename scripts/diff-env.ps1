@@ -5,14 +5,15 @@ param (
 )
 
 $ErrorActionPreference = "Continue"
-$root = (Split-Path -Parent $PSScriptRoot)
-$userDir = "$env:USERPROFILE\.t3\userdata"
-$cursorDir = "$env:USERPROFILE\.cursor"
-$geminiDir = "$env:USERPROFILE\.gemini\config"
-$providersRoot = "$root\config\providers"
-$geminiTarget = "$providersRoot\gemini"
-
+. "$PSScriptRoot\sync-utils.ps1"
+if (Invoke-InPwshIfAvailable $PSCommandPath $PSBoundParameters) { exit $LASTEXITCODE }
 . "$PSScriptRoot\secret-utils.ps1"
+
+$root = $script:SyncRoot
+$userDir = $script:UserDir
+$cursorDir = $script:CursorDir
+$geminiDir = $script:GeminiDir
+$geminiTarget = "$root\config\providers\gemini"
 
 Write-Host "=====================================================" -ForegroundColor Cyan
 Write-Host " T3 / Provider Environment Diff & Secret Inspection" -ForegroundColor Cyan
@@ -21,56 +22,71 @@ Write-Host "=====================================================" -ForegroundCo
 
 $hasDiffs = $false
 $diffSummary = @()
-$missedSecrets = @()
 
+function Add-Diff {
+    param ([string]$Text, [string]$Summary)
+    Write-Host $Text -ForegroundColor Yellow
+    $script:hasDiffs = $true
+    $script:diffSummary += $Summary
+}
+
+# Compares parsed JSON. With -Sanitize the local copy is masked first, the way backup.ps1
+# writes it, so a local raw secret vs. its ${VAR} placeholder in the repo is not a diff.
 function Compare-ConfigJson {
     param (
         [string]$LocalPath,
         [string]$RepoPath,
-        [string]$DisplayName
+        [string]$DisplayName,
+        [switch]$Sanitize
     )
     if (-not (Test-Path $LocalPath)) {
-        if (Test-Path $RepoPath) {
-            Write-Host "[-] $DisplayName is missing locally (exists in repo)." -ForegroundColor Yellow
-            $script:hasDiffs = $true
-            $script:diffSummary += "Missing local: $DisplayName"
-        }
+        if (Test-Path $RepoPath) { Add-Diff "[-] $DisplayName is missing locally (exists in repo)." "Missing local: $DisplayName" }
         return
     }
     if (-not (Test-Path $RepoPath)) {
-        Write-Host "[+] $DisplayName is new locally (not tracked in repo)." -ForegroundColor Yellow
-        $script:hasDiffs = $true
-        $script:diffSummary += "New local: $DisplayName"
+        Add-Diff "[+] $DisplayName is new locally (not tracked in repo)." "New local: $DisplayName"
         return
     }
 
-    $localRaw = Get-Content $LocalPath -Raw
-    $repoRaw = Get-Content $RepoPath -Raw
-
     try {
-        $localObj = $localRaw | ConvertFrom-Json
-        $repoObj = $repoRaw | ConvertFrom-Json
-        $localNorm = $localObj | ConvertTo-Json -Depth 10
-        $repoNorm = $repoObj | ConvertTo-Json -Depth 10
-        if ($localNorm -ne $repoNorm) {
-            Write-Host "[*] Diff detected in $DisplayName" -ForegroundColor Yellow
-            $script:hasDiffs = $true
-            $script:diffSummary += "Modified: $DisplayName"
-        } else {
-            Write-Host "    [OK] $DisplayName matches repo" -ForegroundColor DarkGray
-        }
+        $localObj = Read-JsonFile $LocalPath
+        if ($Sanitize) { Sanitize-ObjectSecrets -Obj $localObj -ContextName $DisplayName -Quiet }
+        $same = (ConvertTo-JsonText $localObj -Compress) -eq (ConvertTo-JsonText (Read-JsonFile $RepoPath) -Compress)
     } catch {
-        if ($localRaw.Trim() -ne $repoRaw.Trim()) {
-            Write-Host "[*] Diff detected in $DisplayName (raw text)" -ForegroundColor Yellow
-            $script:hasDiffs = $true
-            $script:diffSummary += "Modified: $DisplayName"
-        } else {
-            Write-Host "    [OK] $DisplayName matches repo" -ForegroundColor DarkGray
-        }
+        $same = ([System.IO.File]::ReadAllText($LocalPath).Trim() -replace "`r", "") -eq ([System.IO.File]::ReadAllText($RepoPath).Trim() -replace "`r", "")
+    }
+    if ($same) {
+        Write-Host "    [OK] $DisplayName matches repo" -ForegroundColor DarkGray
+    } else {
+        Add-Diff "[*] Diff detected in $DisplayName" "Modified: $DisplayName"
     }
 }
 
-function Compare-DirectoryNames {
+# Hash of a file's content with CR removed, so CRLF and LF copies compare equal.
+function Get-ContentHash {
+    param ([string]$Path)
+    $bytes = [System.IO.File]::ReadAllBytes($Path)
+    $filtered = New-Object System.Collections.Generic.List[byte] $bytes.Length
+    foreach ($b in $bytes) { if ($b -ne 13) { $filtered.Add($b) } }
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    return [System.BitConverter]::ToString($sha.ComputeHash($filtered.ToArray()))
+}
+
+function Get-TreeHashes {
+    param ([string]$Dir)
+    $map = @{}
+    if (-not (Test-Path $Dir)) { return $map }
+    # EnumerateFiles returns paths starting with exactly $Dir (no 8.3 short/long name mismatch).
+    $dirPath = $Dir.TrimEnd('\')
+    foreach ($f in [System.IO.Directory]::EnumerateFiles($dirPath, '*', [System.IO.SearchOption]::AllDirectories)) {
+        $map[$f.Substring($dirPath.Length + 1)] = Get-ContentHash $f
+    }
+    return $map
+}
+
+# Compares item names and file contents. Items only in the repo are reported but are not
+# an error: backup never deletes them (another machine may still use them).
+function Compare-Directory {
     param (
         [string]$LocalDir,
         [string]$RepoDir,
@@ -81,89 +97,71 @@ function Compare-DirectoryNames {
 
     $missingLocally = @($repoItems | Where-Object { $localItems -notcontains $_ })
     $newLocally = @($localItems | Where-Object { $repoItems -notcontains $_ })
+    $modified = @()
+    foreach ($name in ($localItems | Where-Object { $repoItems -contains $_ })) {
+        $l = Get-TreeHashes "$LocalDir\$name"
+        $r = Get-TreeHashes "$RepoDir\$name"
+        foreach ($k in $l.Keys) {
+            if (-not $r.ContainsKey($k) -or $r[$k] -ne $l[$k]) { $modified += $name; break }
+        }
+    }
 
-    if ($missingLocally.Count -gt 0) {
-        Write-Host "[-] $CategoryName missing locally: $($missingLocally -join ', ')" -ForegroundColor Yellow
-        $script:hasDiffs = $true
-        $script:diffSummary += "Missing local $($CategoryName): $($missingLocally -join ', ')"
-    }
-    if ($newLocally.Count -gt 0) {
-        Write-Host "[+] $CategoryName new locally: $($newLocally -join ', ')" -ForegroundColor Yellow
-        $script:hasDiffs = $true
-        $script:diffSummary += "New local $($CategoryName): $($newLocally -join ', ')"
-    }
-    if ($missingLocally.Count -eq 0 -and $newLocally.Count -eq 0) {
-        $commonCount = $localItems.Count
-        Write-Host "    [OK] $CategoryName ($commonCount items) match repo" -ForegroundColor DarkGray
+    if ($missingLocally.Count -gt 0) { Add-Diff "[-] $CategoryName missing locally: $($missingLocally -join ', ')" "Missing local $($CategoryName): $($missingLocally -join ', ')" }
+    if ($newLocally.Count -gt 0) { Add-Diff "[+] $CategoryName new locally: $($newLocally -join ', ')" "New local $($CategoryName): $($newLocally -join ', ')" }
+    if ($modified.Count -gt 0) { Add-Diff "[*] $CategoryName changed locally: $($modified -join ', ')" "Modified $($CategoryName): $($modified -join ', ')" }
+    if ($missingLocally.Count -eq 0 -and $newLocally.Count -eq 0 -and $modified.Count -eq 0) {
+        Write-Host "    [OK] $CategoryName ($($localItems.Count) items) match repo" -ForegroundColor DarkGray
     }
 }
 
-function Scan-FileForSecrets {
-    param (
-        [string]$FilePath,
-        [string]$DisplayName
-    )
-    if (-not (Test-Path $FilePath)) { return }
-    $content = Get-Content $FilePath -Raw
-    if (-not $content -or -not $content.Trim()) { return }
-
-    try {
-        $obj = $content | ConvertFrom-Json
-        $script:currentFile = $DisplayName
-        Find-SecretsInObject -Obj $obj -Context $DisplayName
-    } catch {}
-}
-
-function Find-SecretsInObject {
-    param (
-        [object]$Obj,
-        [string]$Context
-    )
-    if ($null -eq $Obj) { return }
-    if ($Obj -is [System.Management.Automation.PSCustomObject] -or $Obj -is [System.Collections.IDictionary]) {
-        $props = if ($Obj -is [System.Collections.IDictionary]) { $Obj.Keys } else { $Obj.PSObject.Properties.Name }
-        foreach ($p in $props) {
-            $v = if ($Obj -is [System.Collections.IDictionary]) { $Obj[$p] } else { $Obj.$p }
-            if ($v -is [string] -and (Test-PotentialSecret -Key $p -Value $v)) {
-                $script:missedSecrets += [PSCustomObject]@{
-                    Location = "$Context.$p"
-                    Key = $p
-                    Length = $v.Length
-                    Preview = "$($v.Substring(0, [Math]::Min(8, $v.Length)))..."
-                }
-            } elseif ($v -is [System.Management.Automation.PSCustomObject] -or $v -is [System.Collections.IDictionary] -or $v -is [System.Collections.IEnumerable] -and -not ($v -is [string])) {
-                Find-SecretsInObject -Obj $v -Context "$Context.$p"
-            }
-        }
-    } elseif ($Obj -is [System.Collections.IEnumerable] -and -not ($Obj -is [string])) {
-        foreach ($item in $Obj) {
-            Find-SecretsInObject -Obj $item -Context $Context
-        }
+function Compare-SharedSettings {
+    $localPath = "$userDir\settings.json"
+    $repoPath = "$root\config\settings.template.json"
+    if (-not (Test-Path $localPath) -or -not (Test-Path $repoPath)) { return }
+    $local = Read-JsonFile $localPath
+    $repo = Read-JsonFile $repoPath
+    $changed = @($script:SharedSettingsKeys | Where-Object {
+        (Get-JsonKey (Get-JsonMember $local $_)) -ne (Get-JsonKey (Get-JsonMember $repo $_))
+    })
+    if ($changed.Count -gt 0) {
+        Add-Diff "[*] Diff detected in settings.json shared keys: $($changed -join ', ')" "Modified: settings ($($changed -join ', '))"
+    } else {
+        Write-Host "    [OK] settings.json shared keys match repo" -ForegroundColor DarkGray
     }
 }
 
 Write-Host "`n--- 1. Comparing Local vs. Repo Configs ---" -ForegroundColor Cyan
 Compare-ConfigJson -LocalPath "$userDir\client-settings.json" -RepoPath "$root\config\client-settings.json" -DisplayName "client-settings.json"
 Compare-ConfigJson -LocalPath "$userDir\keybindings.json" -RepoPath "$root\config\keybindings.json" -DisplayName "keybindings.json"
-Compare-ConfigJson -LocalPath "$userDir\desktop-settings.json" -RepoPath "$root\config\desktop-settings.json" -DisplayName "desktop-settings.json"
-Compare-ConfigJson -LocalPath "$cursorDir\mcp.json" -RepoPath "$root\config\mcp.json" -DisplayName "mcp.json (~/.cursor)"
-Compare-ConfigJson -LocalPath "$geminiDir\config.json" -RepoPath "$geminiTarget\config.json" -DisplayName "gemini/config.json"
-Compare-ConfigJson -LocalPath "$geminiDir\mcp_config.json" -RepoPath "$geminiTarget\mcp_config.json" -DisplayName "gemini/mcp_config.json"
+Compare-SharedSettings
+Compare-ConfigJson -LocalPath "$cursorDir\mcp.json" -RepoPath "$root\config\mcp.json" -DisplayName "mcp.json (~/.cursor)" -Sanitize
+Compare-ConfigJson -LocalPath "$geminiDir\config.json" -RepoPath "$geminiTarget\config.json" -DisplayName "gemini/config.json" -Sanitize
+Compare-ConfigJson -LocalPath "$geminiDir\mcp_config.json" -RepoPath "$geminiTarget\mcp_config.json" -DisplayName "gemini/mcp_config.json" -Sanitize
 
 Write-Host "`n--- 2. Comparing Gemini Skills & Plugins ---" -ForegroundColor Cyan
-Compare-DirectoryNames -LocalDir "$geminiDir\skills" -RepoDir "$geminiTarget\skills" -CategoryName "gemini/skills"
-Compare-DirectoryNames -LocalDir "$geminiDir\plugins" -RepoDir "$geminiTarget\plugins" -CategoryName "gemini/plugins"
+Compare-Directory -LocalDir "$geminiDir\skills" -RepoDir "$geminiTarget\skills" -CategoryName "gemini/skills"
+Compare-Directory -LocalDir "$geminiDir\plugins" -RepoDir "$geminiTarget\plugins" -CategoryName "gemini/plugins"
 
 Write-Host "`n--- 3. Scanning Local Environment for Missed / Hardcoded Secrets ---" -ForegroundColor Cyan
-Scan-FileForSecrets -FilePath "$userDir\settings.json" -DisplayName "settings.json"
-Scan-FileForSecrets -FilePath "$cursorDir\mcp.json" -DisplayName "mcp.json"
-Scan-FileForSecrets -FilePath "$geminiDir\config.json" -DisplayName "gemini/config.json"
-Scan-FileForSecrets -FilePath "$geminiDir\mcp_config.json" -DisplayName "gemini/mcp_config.json"
+$scanTargets = [ordered]@{
+    "settings.json"          = "$userDir\settings.json"
+    "mcp.json"               = "$cursorDir\mcp.json"
+    "gemini/config.json"     = "$geminiDir\config.json"
+    "gemini/mcp_config.json" = "$geminiDir\mcp_config.json"
+}
+foreach ($name in $scanTargets.Keys) {
+    try {
+        $obj = Read-JsonFile $scanTargets[$name]
+        if ($null -ne $obj) { Sanitize-ObjectSecrets -Obj $obj -ContextName $name -ReportOnly }
+    } catch {
+        Write-Warning "Could not parse $($scanTargets[$name]): $_"
+    }
+}
 
-if ($missedSecrets.Count -gt 0) {
-    Write-Host "[!] Found $($missedSecrets.Count) potential secret(s) in active local files:" -ForegroundColor Red
-    foreach ($s in $missedSecrets) {
-        Write-Host "    - $($s.Location) [Key: $($s.Key), Length: $($s.Length), Preview: $($s.Preview)]" -ForegroundColor Yellow
+if ($script:SecretFindings.Count -gt 0) {
+    Write-Host "[!] Found $($script:SecretFindings.Count) potential secret(s) in active local files (backup will mask them):" -ForegroundColor Red
+    foreach ($s in $script:SecretFindings) {
+        Write-Host "    - $($s.Location) -> $($s.Placeholder) [length: $($s.Length), preview: $($s.Preview)]" -ForegroundColor Yellow
     }
 } else {
     Write-Host "    [OK] No unmasked secrets detected in local config files." -ForegroundColor Green
